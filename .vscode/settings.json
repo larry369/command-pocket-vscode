@@ -1,0 +1,5 @@
+{
+  "terminal.integrated.env.windows": {
+    "PATH": "${env:NVM_HOME}\\v24.14.0;${env:PATH}"
+  }
+}
