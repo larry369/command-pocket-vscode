@@ -256,6 +256,11 @@ export function activate(context: vscode.ExtensionContext) {
             const terminal = terminalMap.get(node.item.id);
             if (terminal) {
                 terminal.sendText('\u0003', false);
+                if (process.platform === 'win32') {
+                    setTimeout(() => {
+                        terminal.sendText('y', true);
+                    }, 250);
+                }
             }
             provider.setRunning(node.item.id, false);
         })

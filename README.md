@@ -2,6 +2,8 @@
 
 A clean, hierarchical command pocket for Visual Studio Code. Organize frequently used commands in nested groups and sub-groups, inherit working directories cleanly, reorder via drag and drop, and copy or run commands right from the Explorer sidebar.
 
+![Command Pocket Demo](images/demo.gif)
+
 ## Features
 
 - **Nested Groups & Sub-groups**: Create groups and sub-groups at any depth to keep project commands organized.
