@@ -1,6 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { PocketTreeNode, PocketTreeProvider } from './PocketTreeProvider';
+import { PocketGroup } from './types';
 
 function isLongRunningCommand(cmd: string): boolean {
     const normalized = cmd.trim().toLowerCase();
@@ -302,6 +303,83 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('commandPocket.deleteNode', (node: PocketTreeNode) => {
             if (!node) return;
             provider.deleteNode(node);
+        })
+    );
+
+    // 8. Export Groups to JSON
+    context.subscriptions.push(
+        vscode.commands.registerCommand('commandPocket.exportGroups', async () => {
+            const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri;
+            const defaultUri = workspaceFolder
+                ? vscode.Uri.joinPath(workspaceFolder, 'command-pocket-groups.json')
+                : vscode.Uri.file('command-pocket-groups.json');
+
+            const uri = await vscode.window.showSaveDialog({
+                defaultUri,
+                filters: { 'JSON Files': ['json'] },
+                saveLabel: 'Export Groups'
+            });
+            if (!uri) return;
+
+            const payload = {
+                version: 1,
+                exportedAt: new Date().toISOString(),
+                groups: provider.exportGroupsData()
+            };
+
+            await vscode.workspace.fs.writeFile(
+                uri,
+                Buffer.from(JSON.stringify(payload, null, 2), 'utf8')
+            );
+            vscode.window.setStatusBarMessage(`$(check) Exported to ${uri.fsPath}`, 3000);
+        })
+    );
+
+    // 9. Import Groups from JSON
+    context.subscriptions.push(
+        vscode.commands.registerCommand('commandPocket.importGroups', async () => {
+            const uris = await vscode.window.showOpenDialog({
+                canSelectFiles: true,
+                canSelectFolders: false,
+                canSelectMany: false,
+                filters: { 'JSON Files': ['json'] },
+                openLabel: 'Import Groups'
+            });
+            if (!uris || uris.length === 0) return;
+
+            const modePick = await vscode.window.showQuickPick(
+                [
+                    {
+                        label: 'Merge (Append)',
+                        description: 'Keep existing groups and append imported ones',
+                        value: 'merge' as const
+                    },
+                    {
+                        label: 'Replace All',
+                        description: 'Overwrite current groups with imported data',
+                        value: 'replace' as const
+                    }
+                ],
+                { placeHolder: 'How should imported groups be applied?' }
+            );
+            if (!modePick) return;
+
+            try {
+                const rawBytes = await vscode.workspace.fs.readFile(uris[0]);
+                const parsed = JSON.parse(Buffer.from(rawBytes).toString('utf8')) as
+                    | PocketGroup[]
+                    | { groups?: unknown };
+
+                const groupsCandidate = Array.isArray(parsed) ? parsed : parsed?.groups;
+                const count = provider.importGroupsData(groupsCandidate, modePick.value);
+
+                vscode.window.showInformationMessage(
+                    `Command Pocket: Imported ${count} group(s) (${modePick.value}).`
+                );
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                vscode.window.showErrorMessage(`Command Pocket import failed: ${message}`);
+            }
         })
     );
 

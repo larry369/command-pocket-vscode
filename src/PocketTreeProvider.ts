@@ -5,6 +5,10 @@ export type PocketTreeNode =
   | { kind: 'group'; group: PocketGroup }
   | { kind: 'item'; groupId: string; item: PocketItem };
 
+type DragPayload =
+  | { kind: 'group'; groupId: string }
+  | { kind: 'item'; groupId: string; itemId: string };
+
 const DRAG_MIME_TYPE = 'application/vnd.code.tree.commandpocketview';
 const STORAGE_KEY = 'commandPocket.groups';
 
@@ -55,7 +59,7 @@ export class PocketTreeProvider
   }
 
   private save(): void {
-    this.context.globalState.update(STORAGE_KEY, this.groups);
+    void this.context.globalState.update(STORAGE_KEY, this.groups);
   }
 
   private findGroupById(list: PocketGroup[], id: string): PocketGroup | undefined {
@@ -63,6 +67,25 @@ export class PocketTreeProvider
       if (g.id === id) return g;
       const found = this.findGroupById(g.groups, id);
       if (found) return found;
+    }
+    return undefined;
+  }
+
+  private findGroupParentAndIndex(
+    list: PocketGroup[],
+    id: string
+  ): { parentList: PocketGroup[]; index: number; parentId: string | undefined } | undefined {
+    const idx = list.findIndex((g) => g.id === id);
+    if (idx !== -1) {
+      return { parentList: list, index: idx, parentId: undefined };
+    }
+    for (const g of list) {
+      const childIdx = g.groups.findIndex((c) => c.id === id);
+      if (childIdx !== -1) {
+        return { parentList: g.groups, index: childIdx, parentId: g.id };
+      }
+      const deep = this.findGroupParentAndIndex(g.groups, id);
+      if (deep) return deep;
     }
     return undefined;
   }
@@ -115,10 +138,10 @@ export class PocketTreeProvider
   ): void {
     if (source.length === 0) return;
     const node = source[0];
-    const payload =
+    const payload: DragPayload =
       node.kind === 'group'
-        ? { kind: 'group' as const, groupId: node.group.id }
-        : { kind: 'item' as const, groupId: node.groupId, itemId: node.item.id };
+        ? { kind: 'group', groupId: node.group.id }
+        : { kind: 'item', groupId: node.groupId, itemId: node.item.id };
 
     dataTransfer.set(DRAG_MIME_TYPE, new vscode.DataTransferItem(JSON.stringify(payload)));
   }
@@ -130,56 +153,101 @@ export class PocketTreeProvider
     const raw = dataTransfer.get(DRAG_MIME_TYPE);
     if (!raw || typeof raw.value !== 'string') return;
 
-    const payload = JSON.parse(raw.value) as
-      | { kind: 'group'; groupId: string }
-      | { kind: 'item'; groupId: string; itemId: string };
+    let payload: DragPayload;
+    try {
+      payload = JSON.parse(raw.value) as DragPayload;
+    } catch {
+      return;
+    }
 
     if (payload.kind === 'group') {
       const movingGroup = this.findGroupById(this.groups, payload.groupId);
       if (!movingGroup) return;
 
+      // 拖到空白處 -> 移到最外層尾端
       if (!target) {
-        this.groups = this.removeGroupById(this.groups, movingGroup.id);
-        this.groups.push(movingGroup);
+        const nextGroups = this.removeGroupById(this.groups, movingGroup.id);
+        nextGroups.push(movingGroup);
+        this.groups = nextGroups;
         this.save();
         this.refresh();
         return;
       }
 
-      const destGroup =
-        target.kind === 'group'
-          ? target.group
-          : this.findGroupById(this.groups, target.groupId);
-      if (!destGroup || this.isDescendantGroup(movingGroup, destGroup.id)) return;
+      const destGroupId = target.kind === 'group' ? target.group.id : target.groupId;
+      if (destGroupId === movingGroup.id) return;
 
-      this.groups = this.removeGroupById(this.groups, movingGroup.id);
-      destGroup.groups.push(movingGroup);
+      const sourceLoc = this.findGroupParentAndIndex(this.groups, movingGroup.id);
+      const targetLoc = this.findGroupParentAndIndex(this.groups, destGroupId);
+      if (!sourceLoc || !targetLoc) return;
+
+      // 同層 Group 拖曳 -> 做同層排序（避免誤塞進資料夾）
+      if (target.kind === 'group' && sourceLoc.parentId === targetLoc.parentId) {
+        const list = sourceLoc.parentList;
+        const fromIdx = sourceLoc.index;
+        const toIdx = targetLoc.index;
+        if (fromIdx === toIdx) return;
+
+        const [moved] = list.splice(fromIdx, 1);
+        list.splice(toIdx, 0, moved);
+
+        this.save();
+        this.refresh();
+        return;
+      }
+
+      // 不同層 -> 移入目標群組（防呆：不能移入自己子孫）
+      const currentDestGroup = this.findGroupById(this.groups, destGroupId);
+      if (!currentDestGroup || this.isDescendantGroup(movingGroup, currentDestGroup.id)) {
+        return;
+      }
+
+      const nextGroups = this.removeGroupById(this.groups, movingGroup.id);
+      const latestDestGroup = this.findGroupById(nextGroups, destGroupId);
+      if (!latestDestGroup) return;
+
+      latestDestGroup.groups.push(movingGroup);
+      this.groups = nextGroups;
       this.save();
       this.refresh();
       return;
     }
 
+    // --- 拖曳 Command (item) ---
     const sourceGroup = this.findGroupById(this.groups, payload.groupId);
     if (!sourceGroup || !target) return;
 
     const itemIndex = sourceGroup.items.findIndex((i) => i.id === payload.itemId);
     if (itemIndex === -1) return;
 
-    const [movingItem] = sourceGroup.items.splice(itemIndex, 1);
-
     if (target.kind === 'group') {
-      target.group.items.push(movingItem);
-    } else {
-      const destGroup = this.findGroupById(this.groups, target.groupId);
+      const [movingItem] = sourceGroup.items.splice(itemIndex, 1);
+      const destGroup = this.findGroupById(this.groups, target.group.id);
       if (!destGroup) {
         sourceGroup.items.splice(itemIndex, 0, movingItem);
         return;
       }
-      const targetIdx = destGroup.items.findIndex((i) => i.id === target.item.id);
-      if (targetIdx === -1) {
-        destGroup.items.push(movingItem);
+      destGroup.items.push(movingItem);
+    } else {
+      const destGroup = this.findGroupById(this.groups, target.groupId);
+      if (!destGroup) return;
+
+      // 同群組排序：往下拖放目標後，往上拖放目標前
+      if (sourceGroup.id === destGroup.id) {
+        const targetIdx = destGroup.items.findIndex((i) => i.id === target.item.id);
+        if (targetIdx === -1 || targetIdx === itemIndex) return;
+
+        const [movingItem] = sourceGroup.items.splice(itemIndex, 1);
+        sourceGroup.items.splice(targetIdx, 0, movingItem);
       } else {
-        destGroup.items.splice(targetIdx, 0, movingItem);
+        // 跨群組：插在目標 Command 前面
+        const [movingItem] = sourceGroup.items.splice(itemIndex, 1);
+        const targetIdx = destGroup.items.findIndex((i) => i.id === target.item.id);
+        if (targetIdx === -1) {
+          destGroup.items.push(movingItem);
+        } else {
+          destGroup.items.splice(targetIdx, 0, movingItem);
+        }
       }
     }
 
@@ -345,5 +413,51 @@ export class PocketTreeProvider
       this.refresh();
     }
     return next;
+  }
+
+  exportGroupsData(): PocketGroup[] {
+    return this.normalizeGroups(
+      JSON.parse(JSON.stringify(this.groups)) as PocketGroup[]
+    );
+  }
+
+  importGroupsData(rawGroups: unknown, mode: 'replace' | 'merge' = 'merge'): number {
+    if (!Array.isArray(rawGroups)) {
+      throw new Error('Invalid format: root must be an array of groups.');
+    }
+
+    const normalized = this.normalizeGroups(rawGroups as PocketGroup[]);
+
+    if (mode === 'replace') {
+      this.groups = normalized;
+    } else {
+      const existingIds = new Set<string>();
+      const collectIds = (list: PocketGroup[]) => {
+        for (const g of list) {
+          existingIds.add(g.id);
+          collectIds(g.groups);
+        }
+      };
+      collectIds(this.groups);
+
+      const ensureUniqueIds = (list: PocketGroup[]): PocketGroup[] =>
+        list.map((g, idx) => {
+          const nextId = existingIds.has(g.id)
+            ? `${g.id}-imported-${Date.now()}-${idx}`
+            : g.id;
+          existingIds.add(nextId);
+          return {
+            ...g,
+            id: nextId,
+            groups: ensureUniqueIds(g.groups)
+          };
+        });
+
+      this.groups = [...this.groups, ...ensureUniqueIds(normalized)];
+    }
+
+    this.save();
+    this.refresh();
+    return normalized.length;
   }
 }

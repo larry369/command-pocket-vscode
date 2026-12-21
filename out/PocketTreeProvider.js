@@ -77,7 +77,7 @@ class PocketTreeProvider {
         }
     }
     save() {
-        this.context.globalState.update(STORAGE_KEY, this.groups);
+        void this.context.globalState.update(STORAGE_KEY, this.groups);
     }
     findGroupById(list, id) {
         for (const g of list) {
@@ -86,6 +86,22 @@ class PocketTreeProvider {
             const found = this.findGroupById(g.groups, id);
             if (found)
                 return found;
+        }
+        return undefined;
+    }
+    findGroupParentAndIndex(list, id) {
+        const idx = list.findIndex((g) => g.id === id);
+        if (idx !== -1) {
+            return { parentList: list, index: idx, parentId: undefined };
+        }
+        for (const g of list) {
+            const childIdx = g.groups.findIndex((c) => c.id === id);
+            if (childIdx !== -1) {
+                return { parentList: g.groups, index: childIdx, parentId: g.id };
+            }
+            const deep = this.findGroupParentAndIndex(g.groups, id);
+            if (deep)
+                return deep;
         }
         return undefined;
     }
@@ -140,51 +156,99 @@ class PocketTreeProvider {
         const raw = dataTransfer.get(DRAG_MIME_TYPE);
         if (!raw || typeof raw.value !== 'string')
             return;
-        const payload = JSON.parse(raw.value);
+        let payload;
+        try {
+            payload = JSON.parse(raw.value);
+        }
+        catch {
+            return;
+        }
         if (payload.kind === 'group') {
             const movingGroup = this.findGroupById(this.groups, payload.groupId);
             if (!movingGroup)
                 return;
+            // 拖到空白處 -> 移到最外層尾端
             if (!target) {
-                this.groups = this.removeGroupById(this.groups, movingGroup.id);
-                this.groups.push(movingGroup);
+                const nextGroups = this.removeGroupById(this.groups, movingGroup.id);
+                nextGroups.push(movingGroup);
+                this.groups = nextGroups;
                 this.save();
                 this.refresh();
                 return;
             }
-            const destGroup = target.kind === 'group'
-                ? target.group
-                : this.findGroupById(this.groups, target.groupId);
-            if (!destGroup || this.isDescendantGroup(movingGroup, destGroup.id))
+            const destGroupId = target.kind === 'group' ? target.group.id : target.groupId;
+            if (destGroupId === movingGroup.id)
                 return;
-            this.groups = this.removeGroupById(this.groups, movingGroup.id);
-            destGroup.groups.push(movingGroup);
+            const sourceLoc = this.findGroupParentAndIndex(this.groups, movingGroup.id);
+            const targetLoc = this.findGroupParentAndIndex(this.groups, destGroupId);
+            if (!sourceLoc || !targetLoc)
+                return;
+            // 同層 Group 拖曳 -> 做同層排序（避免誤塞進資料夾）
+            if (target.kind === 'group' && sourceLoc.parentId === targetLoc.parentId) {
+                const list = sourceLoc.parentList;
+                const fromIdx = sourceLoc.index;
+                const toIdx = targetLoc.index;
+                if (fromIdx === toIdx)
+                    return;
+                const [moved] = list.splice(fromIdx, 1);
+                list.splice(toIdx, 0, moved);
+                this.save();
+                this.refresh();
+                return;
+            }
+            // 不同層 -> 移入目標群組（防呆：不能移入自己子孫）
+            const currentDestGroup = this.findGroupById(this.groups, destGroupId);
+            if (!currentDestGroup || this.isDescendantGroup(movingGroup, currentDestGroup.id)) {
+                return;
+            }
+            const nextGroups = this.removeGroupById(this.groups, movingGroup.id);
+            const latestDestGroup = this.findGroupById(nextGroups, destGroupId);
+            if (!latestDestGroup)
+                return;
+            latestDestGroup.groups.push(movingGroup);
+            this.groups = nextGroups;
             this.save();
             this.refresh();
             return;
         }
+        // --- 拖曳 Command (item) ---
         const sourceGroup = this.findGroupById(this.groups, payload.groupId);
         if (!sourceGroup || !target)
             return;
         const itemIndex = sourceGroup.items.findIndex((i) => i.id === payload.itemId);
         if (itemIndex === -1)
             return;
-        const [movingItem] = sourceGroup.items.splice(itemIndex, 1);
         if (target.kind === 'group') {
-            target.group.items.push(movingItem);
-        }
-        else {
-            const destGroup = this.findGroupById(this.groups, target.groupId);
+            const [movingItem] = sourceGroup.items.splice(itemIndex, 1);
+            const destGroup = this.findGroupById(this.groups, target.group.id);
             if (!destGroup) {
                 sourceGroup.items.splice(itemIndex, 0, movingItem);
                 return;
             }
-            const targetIdx = destGroup.items.findIndex((i) => i.id === target.item.id);
-            if (targetIdx === -1) {
-                destGroup.items.push(movingItem);
+            destGroup.items.push(movingItem);
+        }
+        else {
+            const destGroup = this.findGroupById(this.groups, target.groupId);
+            if (!destGroup)
+                return;
+            // 同群組排序：往下拖放目標後，往上拖放目標前
+            if (sourceGroup.id === destGroup.id) {
+                const targetIdx = destGroup.items.findIndex((i) => i.id === target.item.id);
+                if (targetIdx === -1 || targetIdx === itemIndex)
+                    return;
+                const [movingItem] = sourceGroup.items.splice(itemIndex, 1);
+                sourceGroup.items.splice(targetIdx, 0, movingItem);
             }
             else {
-                destGroup.items.splice(targetIdx, 0, movingItem);
+                // 跨群組：插在目標 Command 前面
+                const [movingItem] = sourceGroup.items.splice(itemIndex, 1);
+                const targetIdx = destGroup.items.findIndex((i) => i.id === target.item.id);
+                if (targetIdx === -1) {
+                    destGroup.items.push(movingItem);
+                }
+                else {
+                    destGroup.items.splice(targetIdx, 0, movingItem);
+                }
             }
         }
         this.save();
@@ -331,6 +395,43 @@ class PocketTreeProvider {
             this.refresh();
         }
         return next;
+    }
+    exportGroupsData() {
+        return this.normalizeGroups(JSON.parse(JSON.stringify(this.groups)));
+    }
+    importGroupsData(rawGroups, mode = 'merge') {
+        if (!Array.isArray(rawGroups)) {
+            throw new Error('Invalid format: root must be an array of groups.');
+        }
+        const normalized = this.normalizeGroups(rawGroups);
+        if (mode === 'replace') {
+            this.groups = normalized;
+        }
+        else {
+            const existingIds = new Set();
+            const collectIds = (list) => {
+                for (const g of list) {
+                    existingIds.add(g.id);
+                    collectIds(g.groups);
+                }
+            };
+            collectIds(this.groups);
+            const ensureUniqueIds = (list) => list.map((g, idx) => {
+                const nextId = existingIds.has(g.id)
+                    ? `${g.id}-imported-${Date.now()}-${idx}`
+                    : g.id;
+                existingIds.add(nextId);
+                return {
+                    ...g,
+                    id: nextId,
+                    groups: ensureUniqueIds(g.groups)
+                };
+            });
+            this.groups = [...this.groups, ...ensureUniqueIds(normalized)];
+        }
+        this.save();
+        this.refresh();
+        return normalized.length;
     }
 }
 exports.PocketTreeProvider = PocketTreeProvider;

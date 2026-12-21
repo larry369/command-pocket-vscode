@@ -2,7 +2,7 @@
   "name": "command-pocket",
   "displayName": "Command Pocket",
   "description": "Project command pocket for VS Code",
-  "version": "0.1.3",
+  "version": "0.1.5",
   "publisher": "larry369",
   "license": "MIT",
   "pricing": "Free",
@@ -22,8 +22,17 @@
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "commandPocketContainer",
+          "title": "Command Pocket",
+          "icon": "images/icon.svg"
+        }
+      ]
+    },
     "views": {
-      "explorer": [
+      "commandPocketContainer": [
         {
           "id": "commandPocketView",
           "name": "Command Pocket"
