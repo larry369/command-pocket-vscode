@@ -2,7 +2,7 @@
   "name": "command-pocket",
   "displayName": "Command Pocket",
   "description": "Project command pocket for VS Code",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "publisher": "lazybones",
   "license": "MIT",
   "pricing": "Free",
