@@ -1,14 +1,30 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { PocketTreeNode, PocketTreeProvider } from './PocketTreeProvider';
-import { PocketGroup } from './types';
+import { PocketGroup, PocketItem } from './types';
+
+const IMPORT_BACKUP_KEY = 'commandPocket.importBackup.v1';
+
+interface ImportBackupSnapshot {
+    savedAt: string;
+    groups: PocketGroup[];
+}
+
+interface PackageJsonShape {
+    name?: unknown;
+    scripts?: Record<string, unknown>;
+}
 
 function isLongRunningCommand(cmd: string): boolean {
     const normalized = cmd.trim().toLowerCase();
     return (
         /\b(start|dev|serve|watch|preview|up)\b/.test(normalized) ||
-        /\b(vite|nodemon|webpack-dev-server)\b/.test(normalized)
+        /\b(vite|nodemon|webpack-dev-server|next|nuxt|astro)\b/.test(normalized)
     );
+}
+
+function createId(prefix: string): string {
+    return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
 function resolveCwd(cwd?: string): string | undefined {
@@ -18,6 +34,16 @@ function resolveCwd(cwd?: string): string | undefined {
 
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     return workspaceFolder ? path.join(workspaceFolder, trimmed) : trimmed;
+}
+
+function toRelativeCwd(pkgDir: string): string | undefined {
+    const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!wsFolder) return pkgDir;
+
+    const rel = path.relative(wsFolder, pkgDir);
+    if (!rel || rel === '.') return undefined;
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return pkgDir;
+    return rel;
 }
 
 async function promptForCwd(
@@ -138,6 +164,127 @@ async function waitForShellIntegration(
             }
         });
     });
+}
+
+function extractImportGroups(rawText: string): PocketGroup[] {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(rawText);
+    } catch {
+        throw new Error('Invalid JSON syntax.');
+    }
+
+    const candidate = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object'
+            ? (parsed as { groups?: unknown }).groups
+            : undefined;
+
+    if (!Array.isArray(candidate)) {
+        throw new Error('Missing "groups" array in JSON.');
+    }
+
+    return candidate as PocketGroup[];
+}
+
+async function pickPackageJsonUri(): Promise<vscode.Uri | undefined> {
+    const candidates = await vscode.workspace.findFiles(
+        '**/package.json',
+        '**/node_modules/**',
+        50
+    );
+
+    if (candidates.length === 1) {
+        return candidates[0];
+    }
+
+    if (candidates.length > 1) {
+        const picked = await vscode.window.showQuickPick(
+            candidates.map((uri) => ({
+                label: vscode.workspace.asRelativePath(uri, false),
+                description: uri.fsPath,
+                uri
+            })),
+            { placeHolder: 'Select a package.json to import scripts from' }
+        );
+        return picked?.uri;
+    }
+
+    const opened = await vscode.window.showOpenDialog({
+        canSelectFiles: true,
+        canSelectMany: false,
+        filters: { 'package.json': ['json'] },
+        openLabel: 'Select package.json'
+    });
+    return opened?.[0];
+}
+
+async function buildGroupFromPackageJsonInteractive(
+    pkgJsonUri: vscode.Uri
+): Promise<{ group: PocketGroup; scriptCount: number } | undefined> {
+    const bytes = await vscode.workspace.fs.readFile(pkgJsonUri);
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(Buffer.from(bytes).toString('utf8'));
+    } catch {
+        throw new Error('Invalid package.json syntax.');
+    }
+
+    const pkg = (parsed && typeof parsed === 'object' ? parsed : {}) as PackageJsonShape;
+    const scripts = pkg.scripts;
+    if (!scripts || typeof scripts !== 'object') {
+        throw new Error('No "scripts" found in package.json.');
+    }
+
+    const entries = Object.entries(scripts).filter(
+        (entry): entry is [string, string] =>
+            typeof entry[1] === 'string' && entry[1].trim().length > 0
+    );
+    if (entries.length === 0) {
+        throw new Error('No runnable scripts found in package.json.');
+    }
+
+    const picked = await vscode.window.showQuickPick(
+        entries.map(([scriptName, rawCmd]) => ({
+            label: scriptName,
+            description: `npm run ${scriptName}`,
+            detail: rawCmd,
+            picked: true,
+            scriptName,
+            rawCmd
+        })),
+        {
+            canPickMany: true,
+            placeHolder: 'Select scripts to import into Command Pocket'
+        }
+    );
+
+    if (!picked || picked.length === 0) {
+        return undefined;
+    }
+
+    const pkgDir = path.dirname(pkgJsonUri.fsPath);
+    const pkgName =
+        typeof pkg.name === 'string' && pkg.name.trim()
+            ? pkg.name.trim()
+            : path.basename(pkgDir);
+    const cwd = toRelativeCwd(pkgDir);
+
+    const items: PocketItem[] = picked.map(({ scriptName, rawCmd }) => ({
+        id: createId('cmd'),
+        content: `npm run ${scriptName}`,
+        cwd,
+        persistent: isLongRunningCommand(`${scriptName} ${rawCmd}`)
+    }));
+
+    const group = {
+        id: createId('grp'),
+        name: `scripts: ${pkgName}`,
+        cwd,
+        items
+    } as PocketGroup;
+
+    return { group, scriptCount: items.length };
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -309,10 +456,7 @@ export function activate(context: vscode.ExtensionContext) {
     // 8. Export Groups to JSON
     context.subscriptions.push(
         vscode.commands.registerCommand('commandPocket.exportGroups', async () => {
-            const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri;
-            const defaultUri = workspaceFolder
-                ? vscode.Uri.joinPath(workspaceFolder, 'command-pocket-groups.json')
-                : vscode.Uri.file('command-pocket-groups.json');
+            const defaultUri = vscode.Uri.file('command-pocket-setup.json');
 
             const uri = await vscode.window.showSaveDialog({
                 defaultUri,
@@ -335,7 +479,7 @@ export function activate(context: vscode.ExtensionContext) {
         })
     );
 
-    // 9. Import Groups from JSON
+    // 9. Import Groups from JSON (with validation, modal confirm on replace, and snapshot backup)
     context.subscriptions.push(
         vscode.commands.registerCommand('commandPocket.importGroups', async () => {
             const uris = await vscode.window.showOpenDialog({
@@ -347,6 +491,16 @@ export function activate(context: vscode.ExtensionContext) {
             });
             if (!uris || uris.length === 0) return;
 
+            let groupsCandidate: PocketGroup[];
+            try {
+                const rawBytes = await vscode.workspace.fs.readFile(uris[0]);
+                groupsCandidate = extractImportGroups(Buffer.from(rawBytes).toString('utf8'));
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                vscode.window.showErrorMessage(`Command Pocket import failed: ${message}`);
+                return;
+            }
+
             const modePick = await vscode.window.showQuickPick(
                 [
                     {
@@ -356,7 +510,7 @@ export function activate(context: vscode.ExtensionContext) {
                     },
                     {
                         label: 'Replace All',
-                        description: 'Overwrite current groups with imported data',
+                        description: 'Overwrite current groups with imported data (backup saved)',
                         value: 'replace' as const
                     }
                 ],
@@ -364,21 +518,50 @@ export function activate(context: vscode.ExtensionContext) {
             );
             if (!modePick) return;
 
+            if (modePick.value === 'replace') {
+                const confirmed = await vscode.window.showWarningMessage(
+                    'Replace All will overwrite existing groups. Continue?',
+                    { modal: true },
+                    'Replace All'
+                );
+                if (confirmed !== 'Replace All') return;
+            }
+
+            const backup: ImportBackupSnapshot = {
+                savedAt: new Date().toISOString(),
+                groups: provider.exportGroupsData()
+            };
+            await context.globalState.update(IMPORT_BACKUP_KEY, backup);
+
             try {
-                const rawBytes = await vscode.workspace.fs.readFile(uris[0]);
-                const parsed = JSON.parse(Buffer.from(rawBytes).toString('utf8')) as
-                    | PocketGroup[]
-                    | { groups?: unknown };
-
-                const groupsCandidate = Array.isArray(parsed) ? parsed : parsed?.groups;
                 const count = provider.importGroupsData(groupsCandidate, modePick.value);
-
                 vscode.window.showInformationMessage(
                     `Command Pocket: Imported ${count} group(s) (${modePick.value}).`
                 );
             } catch (err) {
                 const message = err instanceof Error ? err.message : String(err);
                 vscode.window.showErrorMessage(`Command Pocket import failed: ${message}`);
+            }
+        })
+    );
+
+    // 10. Import Scripts from Project package.json
+    context.subscriptions.push(
+        vscode.commands.registerCommand('commandPocket.importFromProject', async () => {
+            const uri = await pickPackageJsonUri();
+            if (!uri) return;
+
+            try {
+                const result = await buildGroupFromPackageJsonInteractive(uri);
+                if (!result) return;
+
+                const count = provider.importGroupsData([result.group], 'merge');
+                vscode.window.showInformationMessage(
+                    `Command Pocket: Imported ${result.scriptCount} script(s) (${count} group merged).`
+                );
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                vscode.window.showErrorMessage(`Import from project failed: ${message}`);
             }
         })
     );
